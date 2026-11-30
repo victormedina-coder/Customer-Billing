@@ -12,7 +12,6 @@
  *   - Error de red / HTTP / GraphQL → mismo mensaje que el adapter
  *     individual (propagado desde shopifyGraphQL, sin envoltura adicional).
  *   - Pedido sin transacciones → payments: [].
- *   - No usa el endpoint OAuth cuando la marca es de auth estático.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
@@ -46,22 +45,23 @@ function gqlOrdersInRangeResponse(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Fixture de marca (auth estático — evita el paso OAuth en los tests)
+// Fixture de marca OAuth
 // ─────────────────────────────────────────────────────────────────────────────
 
-const STATIC_BRAND_CFG = {
+const ARIAT_BRAND_CFG = {
   key: 'ariat' as const,
   label: 'Ariat',
   storeDomain: 'ariat.myshopify.com',
-  auth: 'static' as const,
-  token: 'shpat_test_token',
+  auth: 'oauth' as const,
+  clientId: 'client-id-ariat',
+  clientSecret: 'client-secret-ariat',
 }
 
 vi.mock('../src/infrastructure/shopify/brands', async (importOriginal) => {
   const original = await importOriginal<typeof import('../src/infrastructure/shopify/brands')>()
   return {
     ...original,
-    getBrandConfig: vi.fn(() => STATIC_BRAND_CFG),
+    getBrandConfig: vi.fn(() => ARIAT_BRAND_CFG),
   }
 })
 
@@ -87,16 +87,21 @@ function makeMonthlyShopifyOrder(overrides: {
   id?: string
   name?: string
   sourceIdentifier?: string | null
+  sourceName?: string
+  processedAt?: string
+  customAttributes?: Array<{ key: string; value: string | null }>
   transactions?: unknown[]
 } = {}) {
   return {
     id: overrides.id ?? 'gid://shopify/Order/1',
     name: overrides.name ?? '#1001',
     createdAt: '2026-06-15T10:00:00Z',
+    processedAt: overrides.processedAt ?? '2026-06-15T10:00:00Z',
     currencyCode: 'MXN',
     email: 'cliente@example.com',
-    sourceName: 'pos',
+    sourceName: overrides.sourceName ?? 'pos',
     sourceIdentifier: overrides.sourceIdentifier !== undefined ? overrides.sourceIdentifier : 'dev-1001',
+    customAttributes: overrides.customAttributes ?? [],
     displayFinancialStatus: 'PAID',
     totalRefundedSet: { shopMoney: { amount: '0.00', currencyCode: 'MXN' } },
     subtotalPriceSet: { shopMoney: { amount: '100.00', currencyCode: 'MXN' } },
@@ -129,11 +134,15 @@ function makeMonthlyShopifyOrder(overrides: {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('ShopifyMonthlyOrderSource.listOrdersInRange', () => {
-  let fetchMock: ReturnType<typeof vi.fn>
+  let fetchMock: ReturnType<typeof vi.fn<(url: string, init: RequestInit) => Promise<Response>>>
 
   beforeEach(() => {
-    fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
+    fetchMock = vi.fn<(url: string, init: RequestInit) => Promise<Response>>()
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) =>
+      String(url).includes('/admin/oauth/access_token')
+        ? Promise.resolve(jsonResponse({ access_token: 'test-token', expires_in: 86400 }))
+        : fetchMock(url, init)
+    )
     vi.resetModules()
   })
 
@@ -333,6 +342,31 @@ describe('ShopifyMonthlyOrderSource.listOrdersInRange', () => {
     expect(normalized.sourceIdentifier).toBe('dev-1001')
   })
 
+  it('importado de Ariat posterior al corte → el Ticket queda como sourceIdentifier; anterior al corte y nativo sin cambio', async () => {
+    const ticket = [{ key: 'Ticket', value: '7-27985' }]
+    fetchMock.mockResolvedValueOnce(gqlOrdersInRangeResponse([
+      makeMonthlyShopifyOrder({ id: 'imp-nov', name: '#54088', sourceName: 'pos-ariat-int', sourceIdentifier: null, processedAt: '2026-11-02T18:04:00Z', customAttributes: ticket }),
+      makeMonthlyShopifyOrder({ id: 'imp-oct', name: '#53990', sourceName: 'pos-ariat-int', sourceIdentifier: null, processedAt: '2026-10-31T20:00:00Z', customAttributes: ticket }),
+      makeMonthlyShopifyOrder({ id: 'native', customAttributes: ticket }),
+    ]))
+
+    const { ShopifyMonthlyOrderSource } = await import(
+      '../src/infrastructure/shopify/ShopifyMonthlyOrderSource'
+    )
+    const result = await new ShopifyMonthlyOrderSource().listOrdersInRange({
+      brandKey: 'ariat',
+      from: FROM,
+      to: TO,
+      cursor: null,
+    })
+
+    expect(result.orders.map(({ order }) => order.sourceIdentifier)).toEqual(['7-27985', null, 'dev-1001'])
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body as string)
+    expect(body.query).toContain('processedAt')
+    expect(body.query).toContain('customAttributes')
+    expect(body.variables.queryStr).toContain('created_at:>=')
+  })
+
   it('múltiples pedidos en una página se normalizan todos', async () => {
     const order1 = makeMonthlyShopifyOrder({ id: 'gid://Order/1', name: '#1001' })
     const order2 = makeMonthlyShopifyOrder({ id: 'gid://Order/2', name: '#1002' })
@@ -350,26 +384,6 @@ describe('ShopifyMonthlyOrderSource.listOrdersInRange', () => {
 
     expect(result.orders).toHaveLength(2)
     expect(result.orders.map((o) => o.order.orderNumber)).toEqual(['#1001', '#1002'])
-  })
-
-  it('con auth=static usa el token directamente (NO llama al endpoint OAuth)', async () => {
-    fetchMock.mockResolvedValueOnce(gqlOrdersInRangeResponse([]))
-
-    const { ShopifyMonthlyOrderSource } = await import(
-      '../src/infrastructure/shopify/ShopifyMonthlyOrderSource'
-    )
-    await new ShopifyMonthlyOrderSource().listOrdersInRange({
-      brandKey: 'ariat',
-      from: FROM,
-      to: TO,
-      cursor: null,
-    })
-
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
-    expect((init.headers as Record<string, string>)['X-Shopify-Access-Token']).toBe(
-      'shpat_test_token'
-    )
   })
 
   // ───────────────────────────────────────────────────────────────────────────
